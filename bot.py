@@ -589,7 +589,10 @@ async def call_browser_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     task = custom_task or DEFAULT_BROWSER_TASK
 
     if _browser_task_lock.locked():
-        await _reply(update, "⏳ A browser task is already running. Wait for it to finish or press 🛑 Stop Agent.")
+        if browser_service.is_stop_requested():
+            await _reply(update, "🛑 Stopping the previous browser task now. Please try again in a few seconds.")
+        else:
+            await _reply(update, "⏳ A browser task is already running. Wait for it to finish or press 🛑 Stop Agent.")
         return
 
     async with _browser_task_lock:
@@ -605,9 +608,28 @@ async def call_browser_handler(update: Update, context: ContextTypes.DEFAULT_TYP
 
         loop = asyncio.get_running_loop()
         owner_id = update.effective_user.id
+        progress_done = False
+        last_progress_key: Optional[Tuple[int, str, str]] = None
+        pending_edits: List[Any] = []
+
+        async def _apply_progress_edit(step_text: str, live_controls: InlineKeyboardMarkup) -> None:
+            if progress_done:
+                return
+            try:
+                await msg_ref.edit_text(step_text, reply_markup=live_controls, parse_mode=HTML)
+            except Exception as e:
+                logger.debug("Progress card edit skipped (%s).", type(e).__name__)
 
         def handle_step_update(step: int, max_steps: int, action_desc: str, current_url: str):
             """Thread-safe real-time UI updater for Telegram."""
+            nonlocal last_progress_key
+            if progress_done:
+                return
+            key = (step, action_desc, current_url)
+            if key == last_progress_key:
+                return
+            last_progress_key = key
+
             step_text = (
                 "🌐 <b>Browser Agent Live Progress</b>\n\n"
                 f"📋 <b>Task:</b> <i>{h(truncate(task, 500))}</i>\n\n"
@@ -626,10 +648,9 @@ async def call_browser_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                 ]
             ])
             try:
-                asyncio.run_coroutine_threadsafe(
-                    msg_ref.edit_text(step_text, reply_markup=live_controls, parse_mode=HTML),
-                    loop
-                )
+                pending_edits[:] = [f for f in pending_edits if not f.done()]
+                fut = asyncio.run_coroutine_threadsafe(_apply_progress_edit(step_text, live_controls), loop)
+                pending_edits.append(fut)
             except Exception:
                 pass
 
@@ -655,11 +676,20 @@ async def call_browser_handler(update: Update, context: ContextTypes.DEFAULT_TYP
             request_approval,
         )
 
+        # Prevent any queued progress edit from overwriting the final result.
+        progress_done = True
+        in_flight = [asyncio.wrap_future(f, loop=loop) for f in pending_edits if not f.done()]
+        if in_flight:
+            try:
+                await asyncio.wait_for(asyncio.gather(*in_flight, return_exceptions=True), timeout=5.0)
+            except asyncio.TimeoutError:
+                logger.warning("Timed out waiting for in-flight progress card edit; sending final result.")
+
         if success:
-            keyboard = [[
+            final_markup = InlineKeyboardMarkup([[
                 InlineKeyboardButton("✅ Close Browser", callback_data="browser_close"),
                 InlineKeyboardButton("🖥️ Keep Open", callback_data="browser_keep"),
-            ]]
+            ]])
             result_text = (
                 "🌐 <b>Browser Agent Result</b>\n\n"
                 f"📋 <b>Task:</b> <i>{h(truncate(task, 500))}</i>\n\n"
@@ -667,12 +697,17 @@ async def call_browser_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                 f"🔗 <b>Final URL:</b> <code>{h(truncate(final_url, 300))}</code>\n\n"
                 "<i>Would you like to close the browser or keep it open for inspection?</i>"
             )
-            await msg_ref.edit_text(result_text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode=HTML)
         else:
-            await msg_ref.edit_text(
-                f"❌ <b>Browser Task Failed:</b>\n{h(truncate(answer, 2500))}\n\n🔗 URL: <code>{h(truncate(final_url, 300))}</code>",
-                parse_mode=HTML,
+            final_markup = None
+            result_text = (
+                f"❌ <b>Browser Task Failed:</b>\n{h(truncate(answer, 2500))}\n\n🔗 URL: <code>{h(truncate(final_url, 300))}</code>"
             )
+
+        try:
+            await msg_ref.edit_text(result_text, parse_mode=HTML)
+        except Exception as e:
+            logger.warning("Could not edit progress card with final result (%s).", type(e).__name__)
+        await msg_ref.reply_text(result_text, reply_markup=final_markup, parse_mode=HTML)
 
 
 @require_auth

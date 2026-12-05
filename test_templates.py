@@ -87,6 +87,17 @@ class TestSearchTemplates(unittest.TestCase):
             self.assertEqual(site_name, expected_name)
             self.assertEqual(formatted_url, expected_url)
 
+    def test_resolve_template_by_site_tld_mismatch(self):
+        """Verify site lookups tolerate common TLD mismatches (e.g. wikipedia.com -> wikipedia.org)."""
+        url, name, q = search_templates.resolve_template_by_site("wikipedia.com", "Palo Alto")
+        self.assertEqual(name, "Wikipedia")
+        self.assertEqual(url, "https://en.wikipedia.org/w/index.php?search=Palo+Alto")
+        self.assertEqual(q, "Palo Alto")
+
+        url_g, name_g, _ = search_templates.resolve_template_by_site("google.com", "Palo Alto")
+        self.assertEqual(name_g, "Google")
+        self.assertEqual(url_g, "https://www.google.com/search?q=Palo+Alto")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1014,7 +1014,16 @@ def resolve_template_by_site(site_or_domain: str, query: str = "") -> Optional[T
             if alias.lower() == site_clean:
                 return _format(entry)
 
-    # 2. Substring domain or alias match
+    # 2. Match domain stem / base name against aliases (handles e.g. 'wikipedia.com' -> 'wikipedia.org')
+    site_stem = site_clean.split(".")[0] if "." in site_clean else site_clean
+    if len(site_stem) >= 3:
+        for entry in SEARCH_TEMPLATES:
+            domain = entry["domain"].lower().removeprefix("www.")
+            domain_stem = domain.split(".")[0]
+            if site_stem == domain_stem or any(a.lower() == site_stem for a in entry["aliases"]):
+                return _format(entry)
+
+    # 3. Substring domain or alias match
     for entry in SEARCH_TEMPLATES:
         domain = entry["domain"].lower()
         if site_clean in domain or any(site_clean in a.lower() for a in entry["aliases"]):

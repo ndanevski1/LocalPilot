@@ -505,8 +505,39 @@ class BrowserApprovalWiringTests(BotTestCase):
         self.assertEqual(req.user_id, OWNER)
         self.assertEqual(req.action, details)
         sent = update.message.reply_text.return_value
-        card_text = sent.reply_text.call_args.args[0]
+        card_text = sent.reply_text.call_args_list[0].args[0]
         self.assertIn("Approval needed", assert_telegram_html(self, card_text))
+        final_text = sent.reply_text.call_args.args[0]
+        self.assertIn("Browser Agent Result", assert_telegram_html(self, final_text))
+
+    def test_final_message_is_sent_without_step_edit_overwrite(self):
+        def fake_browse(task, on_step, approval_fn):
+            on_step(1, 10, "Searching...", "https://example.com")
+            on_step(2, 10, "Goal completed! Compiling response...", "https://example.com/final")
+            return True, "Expected final answer", "https://example.com/final"
+
+        with patch.object(bot.browser_service, "browse_and_answer", side_effect=fake_browse):
+            update = make_update(OWNER)
+            run(bot.call_browser_handler(update, MagicMock(args=[]), custom_task="check site"))
+
+        sent = update.message.reply_text.return_value
+        edited_final = sent.edit_text.call_args.args[0]
+        replied_final = sent.reply_text.call_args.args[0]
+        self.assertIn("Expected final answer", assert_telegram_html(self, edited_final))
+        self.assertIn("Expected final answer", assert_telegram_html(self, replied_final))
+        self.assertNotIn("Compiling response", edited_final)
+        markup = sent.reply_text.call_args.kwargs["reply_markup"]
+        callbacks = [b.callback_data for row in markup.inline_keyboard for b in row]
+        self.assertEqual(callbacks, ["browser_close", "browser_keep"])
+
+    def test_final_message_still_sent_if_progress_edit_fails(self):
+        with patch.object(bot.browser_service, "browse_and_answer", return_value=(True, "Final answer", "https://example.com")):
+            update = make_update(OWNER)
+            update.message.reply_text.return_value.edit_text.side_effect = RuntimeError("Telegram edit error")
+            run(bot.call_browser_handler(update, MagicMock(args=[]), custom_task="check site"))
+
+        replied_final = update.message.reply_text.return_value.reply_text.call_args.args[0]
+        self.assertIn("Final answer", assert_telegram_html(self, replied_final))
 
     def test_second_browser_task_is_refused_while_one_runs(self):
         async def scenario():

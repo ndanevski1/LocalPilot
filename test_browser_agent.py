@@ -416,5 +416,71 @@ class DecomposeIntentTests(unittest.TestCase):
             self.assertEqual(intent["extraction_goal"], "some unparseable prompt")
 
 
+# --------------------------------------------------------------------------- #
+# Loop Guard & Step Memory Tests
+# --------------------------------------------------------------------------- #
+
+class StepMemoryAndLoopGuardTests(BrowserAgentTestCase):
+    def test_visited_url_navigation_and_link_click_are_skipped(self):
+        loop_link = dict(LINK, id="e0", href=SHOP)
+        with patch.object(browser_service, "_get_interactive_elements_and_snapshot", return_value=([loop_link], PAGE_TEXT)):
+            (ok, answer, _), model = self.run_agent([
+                {"action": "navigate", "url": SHOP + "/#top", "note": "Visited shop home."},
+                {"action": "click", "element_id": "e0", "note": "Link loops back."},
+                {"action": "finish", "answer": "Done without looping"},
+            ])
+        self.assertTrue(ok)
+        self.assertEqual(answer, "Done without looping")
+        self.assertEqual(self.page.clicks, [])
+        self.assertEqual(len(self.page.visited), 1)
+        self.assertIn("Already visited", model.all_text())
+
+    def test_max_steps_fallback_combines_step_notes_safely(self):
+        decisions = [
+            {"action": "navigate", "url": f"https://shop.example/page/{i}", "note": f"Fact from page {i}."}
+            for i in range(browser_service.MAX_AGENT_STEPS)
+        ]
+        (ok, answer, _), model = self.run_agent(decisions)
+        self.assertTrue(ok)
+        self.assertEqual(answer, "Final answer from page.")
+        fallback_msg = model.prompts[-1][0]["content"]
+        self.assertIn("STEP NOTES:", fallback_msg)
+        self.assertIn("Fact from page 0.", fallback_msg)
+        self.assertIn("Fact from page 9.", fallback_msg)
+        start = fallback_msg.index(safety.UNTRUSTED_OPEN)
+        end = fallback_msg.index(safety.UNTRUSTED_CLOSE)
+        self.assertTrue(start < fallback_msg.index("STEP NOTES:") < end)
+
+    def test_stop_agent_aborts_blocking_model_call_promptly(self):
+        import threading
+        import time
+
+        gate = threading.Event()
+
+        def slow_chat(model, messages, options=None):
+            gate.wait(timeout=5.0)
+            return {"message": {"content": '{"action": "finish", "answer": "too late"}'}}
+
+        def trigger_stop():
+            time.sleep(0.1)
+            browser_service.stop_agent()
+
+        stopper = threading.Thread(target=trigger_stop)
+        stopper.start()
+        try:
+            start = time.monotonic()
+            with patch.object(browser_service.ollama, "chat", side_effect=slow_chat):
+                ok, answer, _ = browser_service.browse_and_answer("slow task")
+            elapsed = time.monotonic() - start
+        finally:
+            gate.set()
+            stopper.join(timeout=2.0)
+            browser_service._should_stop = False
+
+        self.assertFalse(ok)
+        self.assertIn("stopped", answer.lower())
+        self.assertLess(elapsed, 2.0)
+
+
 if __name__ == "__main__":
     unittest.main()
